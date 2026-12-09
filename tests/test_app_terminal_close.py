@@ -206,7 +206,8 @@ class TerminalCloseTests(TestCase):
                     patch.object(terminal.subprocess, "Popen") as spawn:
                 with self.assertRaisesRegex(OSError, "pipe allocation failed"):
                     terminal.open_session(self.folder, cmd=[sys.executable, "-c", WAITS])
-            spawn.assert_not_called()
+            # Do not dump subprocess arguments (including its environment) on failure.
+            self.assertEqual(spawn.call_count, 0)
             for fd in (master, slave):
                 with self.assertRaises(OSError):
                     os.fstat(fd)
