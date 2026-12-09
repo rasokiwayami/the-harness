@@ -20,8 +20,11 @@ import json
 import locale
 import os
 from pathlib import Path
+from contextlib import ExitStack
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -325,6 +328,12 @@ class TerminalSession:
         self._winpty = None
         self._conpty: _ConPty | None = None
         self._master_fd: int | None = None
+        self._wake_fds: tuple[int, int] | None = None
+        self._reader: threading.Thread | None = None
+        self._posix_lock = threading.Lock()
+        self._posix_closing = False
+        self._reader_stop = threading.Event()
+        self._posix_nonblocking = False
         self._oem_enc = _oem_encoding()
         self._start()
 
@@ -368,21 +377,41 @@ class TerminalSession:
         import struct
         import termios
 
-        master, slave = pty.openpty()
-        try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
-        except OSError:
-            pass
-        try:
-            self._proc = subprocess.Popen(
-                cmd, cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
-                close_fds=True, start_new_session=True,
+        with ExitStack() as startup:
+            master, slave = pty.openpty()
+            startup.callback(os.close, master)
+            try:
+                wake_read, wake_write = os.pipe()
+                startup.callback(os.close, wake_write)
+                startup.callback(os.close, wake_read)
+                try:
+                    select.select([master, wake_read], [], [], 0)
+                except ValueError:
+                    # select() cannot represent high-numbered FDs. A nonblocking reader
+                    # with an interruptible wait also works for those sessions.
+                    os.set_blocking(master, False)
+                    self._posix_nonblocking = True
+                try:
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+                except OSError:
+                    pass
+                proc = subprocess.Popen(
+                    cmd, cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
+                    close_fds=True, start_new_session=True,
+                )
+                startup.callback(self._stop_shell, proc)
+            finally:
+                os.close(slave)
+            self._proc = proc
+            self._master_fd = master
+            self._wake_fds = (wake_read, wake_write)
+            self.pty_kind = "pty"
+            self._reader = threading.Thread(
+                target=self._read_posix, args=(master, proc, wake_read),
+                name=f"pty-{self.id}", daemon=True,
             )
-        finally:
-            os.close(slave)
-        self._master_fd = master
-        self.pty_kind = "pty"
-        threading.Thread(target=self._read_posix, name=f"pty-{self.id}", daemon=True).start()
+            self._reader.start()
+            startup.pop_all()
 
     def _push(self, text: str) -> None:
         if not text:
@@ -441,19 +470,68 @@ class TerminalSession:
             code = self._proc.poll() if self._proc else 0
             self._finish(code)
 
-    def _read_posix(self) -> None:
+    def _read_posix(self, master: int, proc: subprocess.Popen, wake: int) -> None:
         try:
-            while not self._closed and self._master_fd is not None:
+            while not self._reader_stop.is_set():
                 try:
-                    raw = os.read(self._master_fd, 4096)
+                    if not self._posix_nonblocking and wake in select.select([master, wake], [], [])[0]:
+                        break
+                    raw = os.read(master, 4096)
+                except BlockingIOError:
+                    self._reader_stop.wait(0.05)
+                    continue
                 except OSError:
                     break
                 if not raw:
                     break
                 self._push(raw.decode("utf-8", "replace"))
         finally:
-            code = self._proc.poll() if self._proc else 0
-            self._finish(code)
+            self._finish(proc.poll())
+            with self._posix_lock:
+                if self._posix_closing:
+                    self._release_posix_fds()
+
+    def _release_posix_fds(self) -> None:
+        # The caller holds _posix_lock, and the reader is done with these descriptors.
+        if self._master_fd is None:
+            return
+        fds = (self._master_fd, *self._wake_fds)
+        self._master_fd = self._wake_fds = None
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _stop_shell(proc: subprocess.Popen) -> None:
+        # Give the shell a chance to hang up its jobs before forcing it to exit.
+        for sig in (signal.SIGHUP, signal.SIGKILL):
+            try:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, sig)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _write_posix_nonblocking(self, payload: bytes) -> None:
+        remaining = memoryview(payload)
+        while remaining:
+            with self._posix_lock:
+                if self._master_fd is None or self._posix_closing:
+                    raise ValueError("terminal session has exited")
+                try:
+                    written = os.write(self._master_fd, remaining)
+                except BlockingIOError:
+                    written = 0
+            if written:
+                remaining = remaining[written:]
+            else:
+                self._reader_stop.wait(0.05)
 
     @property
     def alive(self) -> bool:
@@ -481,7 +559,11 @@ class TerminalSession:
             self._conpty.write(data.encode("utf-8"))
             return
         if self._master_fd is not None:
-            os.write(self._master_fd, data.encode("utf-8"))
+            payload = data.encode("utf-8")
+            if self._posix_nonblocking:
+                self._write_posix_nonblocking(payload)
+            else:
+                os.write(self._master_fd, payload)
             return
         if self._proc is not None and self._proc.stdin is not None:
             payload = re.sub(r"\r(?!\n)", "\r\n", data) if os.name == "nt" else data
@@ -581,12 +663,29 @@ class TerminalSession:
             except Exception:
                 pass
             self._conpty = None
-        if self._master_fd is not None:
+        if self.pty_kind == "pty":
+            with self._posix_lock:
+                if self._posix_closing:
+                    return
+                self._posix_closing = True
+                proc, self._proc = self._proc, None
             try:
-                os.close(self._master_fd)
-            except OSError:
-                pass
-            self._master_fd = None
+                self._stop_shell(proc)
+            finally:
+                with self._posix_lock:
+                    self._reader_stop.set()
+                    if self._wake_fds is not None:
+                        try:
+                            os.write(self._wake_fds[1], b"\0")
+                        except OSError:
+                            pass
+                self._reader.join(timeout=2)
+                with self._posix_lock:
+                    # If the reader has not returned yet, its finally block closes the
+                    # master. Closing it while it is reading can hang on macOS.
+                    if not self._reader.is_alive():
+                        self._release_posix_fds()
+            return
         if self._proc is not None:
             try:
                 self._proc.terminate()

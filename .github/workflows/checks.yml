@@ -133,6 +133,7 @@ jobs:
           python -m unittest discover -s tests -p test_chat_entrypoint.py
           python -m unittest discover -s tests -p test_terminal_attach.py
           python -m unittest discover -s tests -p test_terminal_resize.py
+          python -m unittest discover -s tests -p test_app_terminal_close.py
           python -m unittest discover -s tests -p test_npm_launcher.py
       - name: Check installed wheel outside the checkout
         run: |
