@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from unittest import TestCase, skipIf
+from unittest.mock import patch
 
 import helpers  # noqa: F401  (source paths)
 
@@ -107,6 +108,9 @@ class TerminalCloseTests(TestCase):
         """A session running the script, and the process ids the script printed."""
         session = terminal.open_session(self.folder, cmd=[sys.executable, "-c", script, *arguments])
         self.addCleanup(terminal.close_session, session.id)
+        proc = session._proc
+        if proc is not None:
+            self.addCleanup(lambda: _kill(proc.pid) if proc.poll() is None else None)
         seen, cursor, found = "", 0, None
         deadline = time.monotonic() + 30
         while found is None and time.monotonic() < deadline:
@@ -119,7 +123,8 @@ class TerminalCloseTests(TestCase):
         self.assertIsNotNone(found, f"the session printed no process id: {seen!r}")
         pids = [int(pid) for pid in found.group(1).split()]
         for pid in pids:
-            self.addCleanup(_kill, pid)
+            if proc is None or pid != proc.pid:
+                self.addCleanup(_kill, pid)
         time.sleep(0.3)  # the reader thread is waiting for more output again
         return session, pids
 
@@ -156,6 +161,61 @@ class TerminalCloseTests(TestCase):
         self.close(session, [shell, kept])
         self.assertTrue(_until(lambda: self.note.exists() and self.note.read_text() == "hung up"),
                         "the process left behind still has the terminal")
+
+    def test_falls_back_when_select_cannot_represent_the_descriptor(self):
+        with patch.object(terminal.select, "select", side_effect=ValueError("fd out of range")):
+            session, (shell,) = self.open(EXITS_WHEN_TOLD)
+            session.write("\n")
+            self.assertTrue(_until(lambda: session.exit_code is not None))
+            self.close(session, [shell])
+
+    def test_immediate_close_defers_descriptor_cleanup_if_reader_is_late(self):
+        reader_started, release_reader = threading.Event(), threading.Event()
+        read_posix = terminal.TerminalSession._read_posix
+
+        def delayed_read(session, *args):
+            reader_started.set()
+            if release_reader.wait(10):
+                read_posix(session, *args)
+
+        with patch.object(terminal.TerminalSession, "_read_posix", delayed_read):
+            session = terminal.open_session(self.folder, cmd=[sys.executable, "-c", WAITS])
+        self.addCleanup(terminal.close_session, session.id)
+        self.addCleanup(release_reader.set)
+        self.assertTrue(reader_started.wait(5))
+        master, (wake_read, wake_write) = session._master_fd, session._wake_fds
+        terminal.close_session(session.id)
+        self.assertTrue(session._reader.is_alive())
+        for fd in (master, wake_read, wake_write):
+            os.fstat(fd)
+        release_reader.set()
+        session._reader.join(5)
+        self.assertFalse(session._reader.is_alive())
+        self.assertIsNone(session._master_fd)
+        for fd in (master, wake_read, wake_write):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_pipe_creation_failure_closes_both_pty_descriptors(self):
+        import pty
+
+        master, slave = pty.openpty()
+        try:
+            with patch.object(pty, "openpty", return_value=(master, slave)), \
+                    patch.object(terminal.os, "pipe", side_effect=OSError("pipe allocation failed")), \
+                    patch.object(terminal.subprocess, "Popen") as spawn:
+                with self.assertRaisesRegex(OSError, "pipe allocation failed"):
+                    terminal.open_session(self.folder, cmd=[sys.executable, "-c", WAITS])
+            spawn.assert_not_called()
+            for fd in (master, slave):
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        finally:
+            for fd in (master, slave):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def test_a_shell_that_exits_by_itself_is_noticed_and_then_closed(self):
         session, (shell,) = self.open(EXITS_WHEN_TOLD)
