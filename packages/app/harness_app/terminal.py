@@ -21,7 +21,9 @@ import locale
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -325,6 +327,8 @@ class TerminalSession:
         self._winpty = None
         self._conpty: _ConPty | None = None
         self._master_fd: int | None = None
+        self._wake_fds: tuple[int, int] | None = None
+        self._reader: threading.Thread | None = None
         self._oem_enc = _oem_encoding()
         self._start()
 
@@ -381,8 +385,10 @@ class TerminalSession:
         finally:
             os.close(slave)
         self._master_fd = master
+        self._wake_fds = os.pipe()
         self.pty_kind = "pty"
-        threading.Thread(target=self._read_posix, name=f"pty-{self.id}", daemon=True).start()
+        self._reader = threading.Thread(target=self._read_posix, name=f"pty-{self.id}", daemon=True)
+        self._reader.start()
 
     def _push(self, text: str) -> None:
         if not text:
@@ -442,18 +448,22 @@ class TerminalSession:
             self._finish(code)
 
     def _read_posix(self) -> None:
+        master, proc, wake = self._master_fd, self._proc, self._wake_fds[0]
         try:
-            while not self._closed and self._master_fd is not None:
+            while True:
                 try:
-                    raw = os.read(self._master_fd, 4096)
-                except OSError:
+                    # Wait in select(), not in read(): macOS does not return from close() on
+                    # a PTY master while another thread is inside read() on it.
+                    if wake in select.select([master, wake], [], [])[0]:
+                        break
+                    raw = os.read(master, 4096)
+                except (OSError, ValueError):
                     break
                 if not raw:
                     break
                 self._push(raw.decode("utf-8", "replace"))
         finally:
-            code = self._proc.poll() if self._proc else 0
-            self._finish(code)
+            self._finish(proc.poll())
 
     @property
     def alive(self) -> bool:
@@ -582,10 +592,32 @@ class TerminalSession:
                 pass
             self._conpty = None
         if self._master_fd is not None:
+            # A closing terminal hangs its shell up: interactive shells ignore SIGTERM, and the
+            # shell passes the hangup on to its jobs before it exits.
+            proc, self._proc = self._proc, None
+            for sig in (signal.SIGHUP, signal.SIGKILL):
+                try:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            # Closing the master then hangs up whatever still holds the terminal. The reader
+            # stops first, so that no read() is in progress on the descriptor.
             try:
-                os.close(self._master_fd)
+                os.write(self._wake_fds[1], b"\0")
             except OSError:
                 pass
+            self._reader.join(timeout=2)
+            for fd in (self._master_fd, *self._wake_fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self._master_fd = None
         if self._proc is not None:
             try:
